@@ -24,6 +24,9 @@
           {% if user.is_authenticated %}
             <a href="{% url 'upload-post' %}" class="navbar-content" data-url-name="upload-post" data-testid="nav-upload-post">Upload Post</a>
             <a href="{% url 'draft_posts' %}" class="navbar-content" data-url-name="draft_posts" data-testid="nav-draft-posts">Drafts</a>
+            {% if user.is_staff %}
+              <a href="{% url 'published_posts' %}" class="navbar-content" data-url-name="published_posts" data-testid="nav-published-posts">Edit Posts</a>
+            {% endif %}
           {% endif %}
 
           {% if user.is_authenticated %}
@@ -72,6 +75,9 @@
         {% if user.is_authenticated %}
           <a href="{% url 'upload-post' %}" class="block px-3 py-2 rounded-xl navbar-content" data-url-name="upload-post">Upload Post</a>
           <a href="{% url 'draft_posts' %}" class="block px-3 py-2 rounded-xl navbar-content" data-url-name="draft_posts">Drafts</a>
+          {% if user.is_staff %}
+            <a href="{% url 'published_posts' %}" class="block px-3 py-2 rounded-xl navbar-content" data-url-name="published_posts">Edit Posts</a>
+          {% endif %}
           <a
             href="#"
             class="block px-3 py-2 rounded-xl navbar-content"

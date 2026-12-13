@@ -3,12 +3,13 @@ from datetime import datetime
 
 import pytest
 from blog.forms import ImageFormSet
-from activities.models import TransportCar
+from activities.models import Activity, TransportCar, TransportWalking
 from blog.forms import PostForm
 from blog import views as blog_views
-from blog.models import Post
+from blog.models import GpsCoordinates, Images, Organisation, Post, Videos
 from django.contrib.messages import get_messages
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client
 from django.urls import reverse
 from PIL import Image
 from PIL.TiffImagePlugin import IFDRational
@@ -591,3 +592,225 @@ def test_draft_detail_is_not_public(authenticated_client):
     response = authenticated_client.get(draft.get_absolute_url())
 
     assert response.status_code == 404
+
+
+@pytest.fixture
+def staff_client(django_user_model):
+    user = django_user_model.objects.create_user(
+        username="staff", password="testpassword", is_staff=True
+    )
+    staff = Client()
+    staff.force_login(user)
+    return staff
+
+
+@pytest.fixture
+def published_post(db):
+    return Post.objects.create(
+        title="Published title",
+        date="2024-06-01",
+        content="Original content",
+        status=Post.ArticleStatus.PUBLISHED,
+    )
+
+
+@pytest.mark.django_db
+def test_published_editor_requires_staff(authenticated_client, published_post):
+    anonymous_client = Client()
+    urls = [
+        reverse("published_posts"),
+        reverse("edit_published_post", args=[published_post.pk]),
+    ]
+    for url in urls:
+        assert anonymous_client.get(url).status_code == 302
+        assert authenticated_client.get(url).status_code == 302
+        assert (
+            authenticated_client.post(
+                url, {"stage": "1", "title": "Changed"}
+            ).status_code
+            == 302
+        )
+    published_post.refresh_from_db()
+    assert published_post.title == "Published title"
+
+
+@pytest.mark.django_db
+def test_published_posts_navigation_and_listing(
+    staff_client, authenticated_client, published_post
+):
+    draft = Post.objects.create(title="Draft title", date="2024-06-01", content="draft")
+    response = staff_client.get(reverse("published_posts"))
+    assert response.status_code == 200
+    assert published_post.title in response.content.decode()
+    assert draft.title not in response.content.decode()
+    assert (
+        reverse("edit_published_post", args=[published_post.pk])
+        in response.content.decode()
+    )
+    assert 'data-testid="nav-published-posts"' in response.content.decode()
+    assert (
+        'data-testid="nav-published-posts"'
+        not in authenticated_client.get(reverse("blog_listing")).content.decode()
+    )
+    assert (
+        staff_client.get(reverse("edit_published_post", args=[draft.pk])).status_code
+        == 404
+    )
+    draft.status = Post.ArticleStatus.ARCHIVED
+    draft.save()
+    assert (
+        staff_client.get(reverse("edit_published_post", args=[draft.pk])).status_code
+        == 404
+    )
+
+
+@pytest.mark.django_db
+def test_edit_published_post_stages_remain_public(staff_client, published_post):
+    org = Organisation.objects.create(name="Restoration group")
+    url = reverse("edit_published_post", args=[published_post.pk])
+    old_url = published_post.get_absolute_url()
+    response = staff_client.get(url)
+    assert response.status_code == 200
+    assert response.context["stage_one_form"].initial["title"] == "Published title"
+    assert response.context["stage_two_form"].initial["content"] == "Original content"
+    assert b"Publish post" not in response.content
+
+    response = staff_client.post(
+        url,
+        {
+            "stage": "1",
+            "title": "Updated title",
+            "date": "2024-06-02",
+            "organisation_tags": [org.pk],
+            "draft_id": "999999",
+        },
+    )
+    assert response.url == f"{url}?stage=2"
+    published_post.refresh_from_db()
+    assert published_post.title == "Updated title"
+    assert published_post.status == Post.ArticleStatus.PUBLISHED
+    assert published_post.get_absolute_url() == old_url
+    assert list(published_post.organisation_tags.all()) == [org]
+
+    response = staff_client.post(url, {"stage": "2", "content": "Updated content"})
+    assert response.url == f"{url}?stage=3"
+    published_post.refresh_from_db()
+    assert published_post.content == "Updated content"
+    assert published_post.status == Post.ArticleStatus.PUBLISHED
+    assert b"Updated content" in staff_client.get(old_url).content
+
+    gps = GpsCoordinates.objects.create(
+        post=published_post, latitude=51, longitude=-1, altitude=10
+    )
+    response = staff_client.post(
+        url,
+        {
+            "stage": "3",
+            "gps-TOTAL_FORMS": "1",
+            "gps-INITIAL_FORMS": "1",
+            "gps-0-id": str(gps.pk),
+            "gps-0-latitude": "52",
+            "gps-0-longitude": "-1",
+            "gps-0-altitude": "10",
+            "images-TOTAL_FORMS": "0",
+            "images-INITIAL_FORMS": "0",
+            "videos-TOTAL_FORMS": "0",
+            "videos-INITIAL_FORMS": "0",
+        },
+    )
+    assert response.url == f"{url}?stage=3"
+    gps.refresh_from_db()
+    assert gps.latitude == 52
+    published_post.refresh_from_db()
+    assert published_post.status == Post.ArticleStatus.PUBLISHED
+
+
+@pytest.mark.django_db
+def test_edit_published_content_preserves_other_transports(
+    staff_client, published_post
+):
+    first_activity = Activity.objects.create(post=published_post)
+    other_activity = Activity.objects.create(post=published_post)
+    car = TransportCar.objects.create(
+        activity=first_activity, distance=10, powertrain="G", passengers=2
+    )
+    walking = TransportWalking.objects.create(activity=other_activity, distance=5)
+
+    response = staff_client.post(
+        reverse("edit_published_post", args=[published_post.pk]),
+        {
+            "stage": "2",
+            "content": "Updated",
+            "travel_option": "car",
+            "distance": "10",
+            "powertrain": "G",
+            "passengers": "2",
+        },
+    )
+    assert response.status_code == 302
+    assert TransportWalking.objects.filter(
+        pk=walking.pk, activity=other_activity
+    ).exists()
+    updated_car = TransportCar.objects.get(activity=first_activity)
+    assert updated_car.distance == car.distance
+    assert updated_car.passengers == car.passengers
+
+
+@pytest.mark.django_db
+def test_edit_published_existing_media(staff_client, published_post, monkeypatch):
+    image = Images.objects.create(
+        post=published_post,
+        image="existing.jpg",
+        caption="Old photo",
+        is_main_image=True,
+    )
+    video = Videos.objects.create(
+        post=published_post, video="existing.mp4", caption="Old video"
+    )
+    monkeypatch.setattr(image.image.storage, "url", lambda name: f"/media/{name}")
+    url = reverse("edit_published_post", args=[published_post.pk])
+    response = staff_client.get(f"{url}?stage=3")
+    assert response.status_code == 200
+    assert b"Old photo" in response.content
+    assert b"Old video" in response.content
+
+    response = staff_client.post(
+        url,
+        {
+            "stage": "3",
+            "gps-TOTAL_FORMS": "0",
+            "gps-INITIAL_FORMS": "0",
+            "images-TOTAL_FORMS": "1",
+            "images-INITIAL_FORMS": "1",
+            "images-0-id": str(image.pk),
+            "images-0-caption": "New photo",
+            "images-0-is_main_image": "on",
+            "videos-TOTAL_FORMS": "1",
+            "videos-INITIAL_FORMS": "1",
+            "videos-0-id": str(video.pk),
+            "videos-0-caption": "New video",
+        },
+    )
+    assert response.status_code == 302
+    image.refresh_from_db()
+    video.refresh_from_db()
+    assert image.caption == "New photo"
+    assert image.image.name == "existing.jpg"
+    assert video.caption == "New video"
+    assert video.video.name == "existing.mp4"
+
+
+@pytest.mark.django_db
+def test_edit_published_invalid_submission_preserves_post(staff_client, published_post):
+    url = reverse("edit_published_post", args=[published_post.pk])
+    response = staff_client.post(url, {"stage": "1", "title": "", "date": "2024-06-01"})
+    assert response.status_code == 200
+    assert b"This field is required" in response.content
+    published_post.refresh_from_db()
+    assert published_post.title == "Published title"
+    assert published_post.status == Post.ArticleStatus.PUBLISHED
+
+    response = staff_client.post(url, {"stage": "3"})
+    assert response.status_code == 200
+    assert b"ManagementForm data is missing" in response.content
+    assert staff_client.post(url, {"stage": "invalid"}).status_code == 404

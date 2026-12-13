@@ -160,6 +160,9 @@ class GpsInlineFormSet(BaseInlineFormSet):
     def clean(self):
         super().clean()
 
+        if not self.management_form.is_valid() or any(self.errors):
+            return
+
         element_idxs_to_clean = []
         observed_coordinates = []
 

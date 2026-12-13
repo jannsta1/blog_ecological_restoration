@@ -25,6 +25,7 @@ from blog.models import Post
 from dal import autocomplete
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.contrib.admin.views.decorators import staff_member_required
 from django.http import Http404
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
@@ -203,6 +204,18 @@ def draft_posts(request):
     return render(request, "blog/draft_posts.html", {"drafts": drafts})
 
 
+@staff_member_required
+def published_posts(request):
+    posts = Post.objects.filter(status=Post.ArticleStatus.PUBLISHED)
+    return render(request, "blog/published_posts.html", {"posts": posts})
+
+
+@staff_member_required
+def edit_published_post(request, id):
+    post = get_object_or_404(Post, pk=id, status=Post.ArticleStatus.PUBLISHED)
+    return post_editor(request, post, editing_published=True)
+
+
 @login_required
 def publish_post(request, id):
     if request.method != "POST":
@@ -250,6 +263,10 @@ def upload_post(request):
         if draft_id
         else None
     )
+    return post_editor(request, draft_post)
+
+
+def post_editor(request, draft_post, *, editing_published=False):
     active_stage = (
         request.POST.get("stage")
         or request.POST.get("publish_stage")
@@ -258,9 +275,13 @@ def upload_post(request):
     )
 
     def upload_url(post_id: int | None = None, stage: str | None = None) -> str:
-        url = reverse("upload-post")
+        url = (
+            reverse("edit_published_post", args=[post_id])
+            if editing_published
+            else reverse("upload-post")
+        )
         query_string = []
-        if post_id is not None:
+        if post_id is not None and not editing_published:
             query_string.append(f"draft={post_id}")
         if stage is not None:
             query_string.append(f"stage={stage}")
@@ -313,13 +334,15 @@ def upload_post(request):
 
         context = {
             "draft_post": draft_post,
+            "editing_published": editing_published,
             "active_stage": active_stage_value or active_stage,
             "stage_one_form": stage_one_form or PostStageOneForm(instance=draft_post),
             "stage_two_form": stage_two_form or PostContentForm(instance=draft_post),
             "stage_two_transport_form": stage_two_transport_form
             or PostTransportForm(initial=transport_initial),
             "gps_formset": gps_formset
-            or GpsFormSet(
+            if gps_formset is not None
+            else GpsFormSet(
                 queryset=GpsCoordinates.objects.filter(post=draft_post)
                 if draft_post
                 else GpsCoordinates.objects.none(),
@@ -327,7 +350,8 @@ def upload_post(request):
                 instance=draft_post,
             ),
             "image_formset": image_formset
-            or ImageFormSet(
+            if image_formset is not None
+            else ImageFormSet(
                 queryset=Images.objects.filter(post=draft_post)
                 if draft_post
                 else Images.objects.none(),
@@ -335,7 +359,8 @@ def upload_post(request):
                 instance=draft_post,
             ),
             "video_formset": video_formset
-            or VideoFormSet(
+            if video_formset is not None
+            else VideoFormSet(
                 queryset=Videos.objects.filter(post=draft_post)
                 if draft_post
                 else Videos.objects.none(),
@@ -353,7 +378,8 @@ def upload_post(request):
         stage_one_form = PostStageOneForm(request.POST, instance=draft_post)
         if stage_one_form.is_valid():
             post = stage_one_form.save(commit=False)
-            post.status = Post.ArticleStatus.DRAFT
+            if not editing_published:
+                post.status = Post.ArticleStatus.DRAFT
             post.save()
             stage_one_form.save_m2m()
             messages.success(request, "Stage 1 saved. Continue with the content step.")
@@ -376,19 +402,37 @@ def upload_post(request):
             with transaction.atomic():
                 stage_two_form.save()
 
+                existing_transport = (
+                    TransportCar.objects.filter(activity__post=draft_post).first()
+                    or TransportPublic.objects.filter(activity__post=draft_post).first()
+                    or TransportWalking.objects.filter(
+                        activity__post=draft_post
+                    ).first()
+                )
                 selected_activity = Activity.objects.filter(post=draft_post).first()
-                if selected_activity is None:
-                    selected_activity = Activity.objects.create(post=draft_post)
 
-                TransportCar.objects.filter(activity__post=draft_post).delete()
-                TransportPublic.objects.filter(activity__post=draft_post).delete()
-                TransportWalking.objects.filter(activity__post=draft_post).delete()
+                if editing_published:
+                    if existing_transport:
+                        selected_activity = existing_transport.activity
+                        existing_transport.delete()
+                else:
+                    if selected_activity is None:
+                        selected_activity = Activity.objects.create(post=draft_post)
+                    TransportCar.objects.filter(activity__post=draft_post).delete()
+                    TransportPublic.objects.filter(activity__post=draft_post).delete()
+                    TransportWalking.objects.filter(activity__post=draft_post).delete()
 
-                travel_option = stage_two_transport_form.cleaned_data.get("travel_option")
+                travel_option = stage_two_transport_form.cleaned_data.get(
+                    "travel_option"
+                )
                 if travel_option:
+                    if selected_activity is None:
+                        selected_activity = Activity.objects.create(post=draft_post)
                     transport_kwargs = {
                         "activity": selected_activity,
-                        "distance": stage_two_transport_form.cleaned_data.get("distance"),
+                        "distance": stage_two_transport_form.cleaned_data.get(
+                            "distance"
+                        ),
                         "carbon_offset": stage_two_transport_form.cleaned_data.get(
                             "carbon_offset"
                         ),
@@ -407,7 +451,9 @@ def upload_post(request):
                     elif travel_option == PostTransportForm.TRAVEL_OPTION_PUBLIC:
                         TransportPublic.objects.create(
                             **transport_kwargs,
-                            type=stage_two_transport_form.cleaned_data.get("public_type"),
+                            type=stage_two_transport_form.cleaned_data.get(
+                                "public_type"
+                            ),
                         )
                     elif travel_option == PostTransportForm.TRAVEL_OPTION_WALKING:
                         TransportWalking.objects.create(**transport_kwargs)
@@ -432,7 +478,9 @@ def upload_post(request):
             )
             return redirect(upload_url(stage="1"))
 
-        publish_after_save = request.POST.get("action") == "publish"
+        publish_after_save = (
+            not editing_published and request.POST.get("action") == "publish"
+        )
 
         post_data = request.POST.copy()
         # Backward compatibility for requests/tests that predate video management fields.
@@ -481,7 +529,12 @@ def upload_post(request):
                     messages.success(request, "Post published.")
                     return redirect(draft_post.get_absolute_url())
 
-            messages.success(request, "Stage 3 saved. Your draft is ready for review.")
+            messages.success(
+                request,
+                "Changes saved."
+                if editing_published
+                else "Stage 3 saved. Your draft is ready for review.",
+            )
             return redirect(upload_url(draft_post.pk, "3"))
 
         return render(
@@ -494,6 +547,9 @@ def upload_post(request):
                 active_stage_value="3",
             ),
         )
+
+    if request.method == "POST" and editing_published:
+        raise Http404("Invalid editor stage.")
 
     if request.method == "POST":
         post_form = PostForm(request.POST, instance=draft_post)

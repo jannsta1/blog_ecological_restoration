@@ -10,6 +10,12 @@ urlpatterns = [
     path("blog-image-gallery/", views.blog_image_gallery, name="blog-image-gallery"),
     path("upload-post/", views.upload_post, name="upload-post"),
     path("draft-posts/", views.draft_posts, name="draft_posts"),
+    path("published-posts/", views.published_posts, name="published_posts"),
+    path(
+        "published-posts/<int:id>/edit/",
+        views.edit_published_post,
+        name="edit_published_post",
+    ),
     path("draft-posts/<int:id>/publish/", views.publish_post, name="publish_post"),
     path("draft-posts/<int:id>/delete/", views.delete_draft, name="delete_draft"),
     path("upload-location/", views.upload_location, name="upload-location"),

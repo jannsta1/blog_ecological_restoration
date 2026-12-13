@@ -65,6 +65,12 @@ Docker, nginx, postgres and nginx: https://testdriven.io/blog/dockerizing-django
 
 # Testing
 
+## Editing published posts
+
+Staff users can select **Edit Posts** in the navigation and open a published post
+in the existing editor. Each stage saves independently, and changes are visible
+to readers immediately; the post remains published.
+
 ## Running all unit and integration tests
 
 ```bash
